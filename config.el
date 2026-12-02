@@ -589,7 +589,8 @@ KEY is the capture template to use; the default is a plain note."
 
 ;; Run/build menu on `SPC r': package.json scripts and arbitrary build commands
 ;; run in an async shell buffer at the project (or package) root.
-(defvar +my/js-script-prefix "bend yarn"
+;; `bend yarn' only on machines that have bend (work); `npm run' everywhere else.
+(defvar +my/js-script-prefix (if (executable-find "bend") "bend yarn" "npm run")
   "Command prefix used to run package.json scripts.")
 
 (defvar +my/run-history nil "History of commands run from `SPC r c'.")
@@ -976,3 +977,22 @@ Falls back to the closest item before PT, then the first item."
   (setq claude-code-ide-cli-path "/opt/homebrew/bin/claude"
         claude-code-ide-terminal-backend 'ghostel)
   (claude-code-ide-emacs-tools-setup))
+
+;; Rich, Typora-ish Markdown: hide syntax, big headings, inline images.
+;; C-c C-x C-m toggles markup hiding when you need to see the raw syntax.
+(after! markdown-mode
+  ;; setq-default: these are buffer-local, so plain setq gets wiped by the mode.
+  (setq-default markdown-hide-markup t
+                markdown-hide-urls t)
+  (setq markdown-fontify-code-blocks-natively t
+        markdown-enable-highlighting-syntax t
+        markdown-display-remote-images t)
+  (add-hook 'markdown-mode-hook #'markdown-display-inline-images)
+  (add-hook 'markdown-mode-hook #'visual-line-mode))
+
+;; Via custom-set-faces! so heading sizes survive theme (re)loads.
+(custom-set-faces!
+  '(markdown-header-face-1 :height 1.6 :weight bold)
+  '(markdown-header-face-2 :height 1.4 :weight bold)
+  '(markdown-header-face-3 :height 1.2 :weight bold)
+  '(markdown-header-face-4 :height 1.1 :weight bold))
