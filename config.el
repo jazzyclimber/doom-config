@@ -222,6 +222,35 @@
    '("j" . previous-line)
    '("k" . next-line)))
 
+;; `p' pastes in normal state.
+(after! meow
+  (meow-normal-define-key '("p" . meow-yank)))
+
+;; `y' copies the selection, or just the character under the cursor when
+;; nothing is selected (Meow's fallback, `kill-ring-save', copies from the old
+;; mark to point instead).
+(defun +my/meow-save-dwim ()
+  (interactive)
+  (if (use-region-p)
+      (meow-save)
+    (let ((select-enable-clipboard meow-use-clipboard))
+      (kill-ring-save (point) (min (1+ (point)) (point-max))))))
+
+(after! meow
+  (meow-normal-define-key '("y" . +my/meow-save-dwim)))
+
+;; Option+Left/Right (your keyboard's arrow-layer keys) only move the cursor one
+;; word. Org rebinds them to promote/demote and move items, so override it in
+;; Org buffers too.
+(after! meow
+  (meow-normal-define-key
+   '("M-<left>"  . backward-word)
+   '("M-<right>" . forward-word)))
+
+(map! :after org :map org-mode-map
+      "M-<left>"  #'backward-word
+      "M-<right>" #'forward-word)
+
 ;; Use a block cursor outside insert state (doom-meow defaults to a thin bar
 ;; everywhere); insert state keeps the blinking bar so the two are easy to tell
 ;; apart.
@@ -352,7 +381,9 @@ If it's already that big, balance all windows instead."
   (meow-normal-define-key
    '("C-j" . +my/scroll-half-page-up)
    '("C-k" . +my/scroll-half-page-down)))
-(map! :leader :desc "Jump to references" "c r" #'+lookup/references)
+(map! :leader
+      :desc "Jump to references" "c r" #'+lookup/references
+      :desc "Rename symbol"      "c R" #'eglot-rename)
 
 ;; `o' in normal state opens what's at point (an org link) or else a file by
 ;; name, in the window to the right, like `o' in dired. Meow's block selection
@@ -407,7 +438,7 @@ Web and mail links just open normally."
 (map! :after magit :map magit-diff-section-map
       [remap magit-visit-thing] #'+my/magit-diff-visit-file-right)
 
-;; `SPC a' / `SPC k' run whatever C-c C-c (accept/confirm) and C-c C-k
+;; `SPC a' / `SPC d' run whatever C-c C-c (accept/confirm) and C-c C-k
 ;; (kill/cancel) do in the current buffer, e.g. finishing or aborting a commit
 ;; message. `SPC k' was doom-meow's duplicate of the code menu, now on `SPC c'.
 (defun +my/run-key-here (keys)
@@ -429,7 +460,7 @@ Web and mail links just open normally."
 
 (map! :leader
       :desc "Confirm (C-c C-c)" "a" #'+my/confirm
-      :desc "Cancel (C-c C-k)"  "k" #'+my/cancel)
+      :desc "Cancel (C-c C-k)"  "d" #'+my/cancel)
 
 ;; Ctrl+Backspace deletes the word before point (default); Alt+Backspace now
 ;; deletes the word after it.
@@ -485,17 +516,25 @@ Outside a project, ask which project file to use."
   (interactive)
   (+my/org-capture-project "P"))
 
+(defun +my/org-capture-source-link ()
+  "Like %a, but the link text is just \"Source\" instead of the raw target."
+  (let ((ann (org-capture-get :annotation)))
+    (cond ((or (null ann) (string-empty-p ann)) "")
+          ((string-match "\\`\\[\\[\\(.*?\\)\\]\\(?:\\[.*\\]\\)?\\]\\'" ann)
+           (org-link-make-string (match-string 1 ann) "Source"))
+          (t ann))))
+
 (after! org-capture
   (add-to-list 'org-capture-templates
                '("p" "Project note" entry
                  (file+function +my/org-project-file +my/org-project-notes-heading)
-                 "* %?\n  %U\n  %a\n")))
+                 "* %?\n  %U\n  %(+my/org-capture-source-link)\n")))
 
 (after! org-capture
   (add-to-list 'org-capture-templates
                '("P" "Project TODO" entry
                  (file+function +my/org-project-file +my/org-project-tasks-heading)
-                 "* TODO %?\n  %U\n  %a\n")))
+                 "* TODO %?\n  %U\n  %(+my/org-capture-source-link)\n")))
 
 (defun +my/org-mark-done ()
   "Mark the heading at point as DONE, whatever state it is in."
@@ -566,13 +605,13 @@ KEY is the capture template to use; the default is a plain note."
   (add-to-list 'org-capture-templates
                '("f" "Note in chosen file" entry
                  (file+function +my/org-capture-target-file +my/org-capture-target-heading)
-                 "* %?\n  %U\n  %a\n")))
+                 "* %?\n  %U\n  %(+my/org-capture-source-link)\n")))
 
 (after! org-capture
   (add-to-list 'org-capture-templates
                '("F" "TODO in chosen file" entry
                  (file+function +my/org-capture-target-file +my/org-capture-target-heading)
-                 "* TODO %?\n  %U\n  %a\n")))
+                 "* TODO %?\n  %U\n  %(+my/org-capture-source-link)\n")))
 
 (map! :leader
       :desc "Project note"  "X" #'+my/org-capture-project
@@ -599,9 +638,12 @@ KEY is the capture template to use; the default is a plain note."
 (defun +my/run-in (command dir)
   "Run COMMAND in DIR in an async shell buffer and remember it."
   (let ((buf (format "*run: %s*" command))
-        (default-directory dir))
+        (default-directory dir)
+        (display-buffer-overriding-action
+         '(display-buffer-no-window (allow-no-window . t))))
     (setq +my/run-last (list command dir buf))
-    (async-shell-command command buf)))
+    (async-shell-command command buf)
+    (message "Running: %s  (SPC r b to view output)" command)))
 
 (defun +my/project-root ()
   (or (and (fboundp 'projectile-project-root) (projectile-project-root))
@@ -748,9 +790,10 @@ With a prefix argument, run it in the current directory instead."
 (map! :leader
       (:prefix-map ("j" . "jump")
        :desc "Save position"       "m" #'+my/pin-set
-       :desc "Jump back to saved"  "j" #'+my/pin-jump))
+       :desc "Jump back to saved"  "j" #'+my/pin-jump
+       :desc "Jump back (xref)"    "b" #'xref-go-back))
 
-;; JSX/TSX outline: `SPC j t' lists components and JSX tags as an indented
+;; JSX/TSX outline: `SPC c o' lists components and JSX tags as an indented
 ;; tree (names only, no props); picking one jumps to it, with live preview.
 (defun +my/jsx-parser ()
   "Return a tree-sitter parser that understands JSX for this buffer."
@@ -911,7 +954,7 @@ Falls back to the closest item before PT, then the first item."
                          :state (consult--jump-state))
         (advice-remove 'vertico--update select)))))
 
-(map! :leader :desc "JSX/TSX outline" "j t" #'+my/jsx-outline)
+(map! :leader :desc "JSX/TSX outline" "c o" #'+my/jsx-outline)
 
 ;; Git permalink: `SPC g y' copies a commit-pinned GitHub link to the selection,
 ;; or to the current line when nothing is selected.
@@ -996,3 +1039,103 @@ Falls back to the closest item before PT, then the first item."
   '(markdown-header-face-2 :height 1.4 :weight bold)
   '(markdown-header-face-3 :height 1.2 :weight bold)
   '(markdown-header-face-4 :height 1.1 :weight bold))
+
+(defun my/org-tags-all-files ()
+  "Tag/property match across every .org file under `org-directory'."
+  (interactive)
+  (let ((org-agenda-files
+         (directory-files-recursively (expand-file-name org-directory) "\\.org$")))
+    (call-interactively #'org-tags-view)))
+
+(map! :leader
+      :desc "Search tags (all org files)" "n m" #'my/org-tags-all-files)
+
+;; csharp-ls (installed as a dotnet global tool) and the Homebrew .NET runtime
+;; aren't on PATH when Emacs.app is launched from the Dock.
+(let ((tools (expand-file-name "~/.dotnet/tools")))
+  (add-to-list 'exec-path tools)
+  (setenv "PATH" (concat tools path-separator (getenv "PATH")))
+  (setenv "DOTNET_ROOT" "/opt/homebrew/opt/dotnet/libexec"))
+
+;; Show eldoc (TypeScript types, signatures) in a popup at point on demand
+;; with `SPC c h', and keep the echo area to a single line.
+(use-package! eldoc-box
+  :commands (eldoc-box-help-at-point eldoc-box-hover-at-point-mode)
+  :init
+  (setq eldoc-echo-area-use-multiline-p nil)
+  (map! :leader :desc "Hover doc popup" "c h" #'eldoc-box-help-at-point)
+  :config
+  (setq eldoc-box-max-pixel-width 800
+        eldoc-box-max-pixel-height 500))
+
+;; The css-modules TS plugin answers go-to-definition for `styles.foo' with the
+;; wrong line in the .module.css file (it reports positions in its generated
+;; typings). Look the class up in the CSS file ourselves instead, and fall back
+;; to the language server for anything else.
+(require 'thingatpt)
+
+(defun +my/css-module-class-location ()
+  "Return (FILE . POS) of the CSS class for `styles.foo' at point, or nil."
+  (when (thing-at-point-looking-at
+         "\\([A-Za-z_$][A-Za-z0-9_$]*\\)\\.\\([A-Za-z_][A-Za-z0-9_-]*\\)")
+    (let ((obj (match-string-no-properties 1))
+          (cls (match-string-no-properties 2))
+          (case-fold-search nil)
+          file)
+      (save-excursion
+        (goto-char (point-min))
+        (when (re-search-forward
+               (format "import[ \t\n]+%s[ \t\n]+from[ \t\n]+['\"]\\([^'\"]+\\.s?css\\)['\"]"
+                       (regexp-quote obj))
+               nil t)
+          (setq file (expand-file-name (match-string-no-properties 1)
+                                       (file-name-directory (or buffer-file-name
+                                                                default-directory))))))
+      (when (and file (file-exists-p file))
+        (with-current-buffer (find-file-noselect file)
+          (save-excursion
+            (goto-char (point-min))
+            (when (re-search-forward
+                   (format "\\.\\(%s\\)\\([^A-Za-z0-9_-]\\|$\\)" (regexp-quote cls))
+                   nil t)
+              (cons file (match-beginning 1)))))))))
+
+(defun +my/css-module-jump (&rest _)
+  "Jump to the CSS module class at point; return non-nil if it did."
+  (when-let ((loc (+my/css-module-class-location)))
+    (xref-push-marker-stack)
+    (find-file (car loc))
+    (goto-char (cdr loc))
+    t))
+
+(advice-add '+lookup/definition :before-until #'+my/css-module-jump)
+
+;; Meow's `U' (undo in selection) just sends C-/ with the region active. Doom's
+;; undo-fu ignores the region unless this is on.
+(after! undo-fu
+  (setq undo-fu-allow-undo-in-region t))
+
+;; Undo within the selection, and keep the selection active so `U' can be
+;; pressed again to keep stepping back.
+(defun +my/meow-undo-in-selection ()
+  (interactive)
+  (when (region-active-p)
+    (let ((cmd (key-binding (kbd "C-/")))
+          (deactivate-mark nil))
+      (setq this-command cmd)
+      (call-interactively cmd)
+      (setq deactivate-mark nil))))
+
+(after! meow
+  (meow-normal-define-key '("U" . +my/meow-undo-in-selection)))
+
+;; `w' marks the word, and pressing it again keeps extending the selection one
+;; word at a time (Meow's own `w' just re-marks the same word).
+(defun +my/meow-mark-word-extend ()
+  (interactive)
+  (if (and (region-active-p) (eq last-command this-command))
+      (call-interactively #'meow-next-word)
+    (call-interactively #'meow-mark-word)))
+
+(after! meow
+  (meow-normal-define-key '("w" . +my/meow-mark-word-extend)))

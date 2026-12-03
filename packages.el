@@ -56,3 +56,6 @@
 ;; selection/file, shows edits as ediff).
 (package! claude-code-ide
   :recipe (:host github :repo "manzaltu/claude-code-ide.el"))
+
+;; Hover docs / types in a popup next to the cursor instead of the echo area.
+(package! eldoc-box)
