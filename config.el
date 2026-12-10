@@ -922,13 +922,98 @@ Falls back to the closest item before PT, then the first item."
         (car (last (cl-remove-if-not (lambda (e) (<= (funcall start e) pt)) entries)))
         (car entries))))
 
+(defconst +my/outline-kinds
+  '((java . (("class_declaration" "class" t)
+             ("interface_declaration" "interface" t)
+             ("enum_declaration" "enum" t)
+             ("record_declaration" "record" t)
+             ("annotation_type_declaration" "@interface" t)
+             ("method_declaration" "ƒ" t)
+             ("constructor_declaration" "ƒ" t)
+             ("compact_constructor_declaration" "ƒ" t)
+             ("variable_declarator" "·" nil)))
+    (c-sharp . (("namespace_declaration" "namespace" t)
+                ("file_scoped_namespace_declaration" "namespace" nil)
+                ("class_declaration" "class" t)
+                ("interface_declaration" "interface" t)
+                ("struct_declaration" "struct" t)
+                ("enum_declaration" "enum" t)
+                ("record_declaration" "record" t)
+                ("record_struct_declaration" "record struct" t)
+                ("method_declaration" "ƒ" t)
+                ("constructor_declaration" "ƒ" t)
+                ("destructor_declaration" "ƒ" t)
+                ("local_function_statement" "ƒ" t)
+                ("property_declaration" "prop" nil)
+                ("variable_declarator" "·" nil))))
+  "Per tree-sitter language: (NODE-TYPE LABEL-PREFIX NESTS-CHILDREN) rows.")
+
+(defun +my/outline-parser (lang)
+  "Return a tree-sitter parser for LANG in this buffer, creating one if needed."
+  (cond
+   ((cl-find-if (lambda (p) (eq (treesit-parser-language p) lang))
+                (treesit-parser-list)))
+   ((treesit-language-available-p lang) (treesit-parser-create lang))
+   (t (user-error "No tree-sitter grammar for %s; install it with M-x treesit-install-language-grammar" lang))))
+
+(defun +my/outline-field-declarator-p (node)
+  "Non-nil if the variable declarator NODE belongs to a class field, not a local."
+  (let* ((parent (treesit-node-parent node))
+         (grandparent (and parent (treesit-node-parent parent))))
+    (or (equal (treesit-node-type parent) "field_declaration")
+        (and grandparent (equal (treesit-node-type grandparent) "field_declaration")))))
+
+(defun +my/treesit-outline-candidates (lang)
+  "Return (LABEL . POSITION) for each declaration in LANG, indented by nesting."
+  (let ((kinds (alist-get lang +my/outline-kinds))
+        (root (treesit-parser-root-node (+my/outline-parser lang)))
+        res)
+    (cl-labels
+        ((walk (node depth)
+           (let* ((type (treesit-node-type node))
+                  (kind (and (or (not (equal type "variable_declarator"))
+                                 (+my/outline-field-declarator-p node))
+                             (assoc type kinds)))
+                  (name-node (and kind (treesit-node-child-by-field-name node "name")))
+                  (d depth))
+             (when name-node
+               (push (cons (propertize (format "%s%s %s  L%d"
+                                               (make-string (* 2 depth) ?\s)
+                                               (nth 1 kind)
+                                               (treesit-node-text name-node t)
+                                               (line-number-at-pos (treesit-node-start node)))
+                                       'my-end (treesit-node-end node))
+                           (treesit-node-start node))
+                     res)
+               (when (nth 2 kind) (setq d (1+ depth))))
+             (dolist (c (treesit-node-children node t))
+               (walk c d)))))
+      (walk root 0))
+    (nreverse res)))
+
+(defun +my/outline-language ()
+  "Return the outline language for this buffer: css, java, c-sharp or jsx."
+  (cond
+   ((+my/css-buffer-p) 'css)
+   ((or (derived-mode-p 'java-mode 'java-ts-mode)
+        (and buffer-file-name (string-match-p "\\.java\\'" buffer-file-name)))
+    'java)
+   ((or (derived-mode-p 'csharp-mode 'csharp-ts-mode)
+        (and buffer-file-name (string-match-p "\\.cs\\'" buffer-file-name)))
+    'c-sharp)
+   (t 'jsx)))
+
 (defun +my/jsx-outline ()
-  "Pick a component or JSX tag from an indented outline and jump to it."
+  "Pick a declaration, component or tag from an indented outline and jump to it.
+Detects CSS, Java, C# and JSX/TSX from the buffer."
   (interactive)
   (require 'consult)
-  (let* ((css (+my/css-buffer-p))
-         (entries (or (if css (+my/css-outline-candidates) (+my/jsx-outline-candidates))
-                      (user-error (if css "No CSS rules found" "No components or JSX tags found"))))
+  (let* ((lang (+my/outline-language))
+         (entries (or (pcase lang
+                        ('css (+my/css-outline-candidates))
+                        ('jsx (+my/jsx-outline-candidates))
+                        (_ (+my/treesit-outline-candidates lang)))
+                      (user-error "Nothing to outline in this %s buffer" lang)))
          (idx (cl-position (+my/outline-entry-at entries (point)) entries))
          (cands (mapcar (lambda (e)
                           (propertize (car e) 'consult--candidate
@@ -954,7 +1039,7 @@ Falls back to the closest item before PT, then the first item."
                          :state (consult--jump-state))
         (advice-remove 'vertico--update select)))))
 
-(map! :leader :desc "JSX/TSX outline" "c o" #'+my/jsx-outline)
+(map! :leader :desc "Code outline" "c o" #'+my/jsx-outline)
 
 ;; Git permalink: `SPC g y' copies a commit-pinned GitHub link to the selection,
 ;; or to the current line when nothing is selected.
@@ -1139,3 +1224,99 @@ Falls back to the closest item before PT, then the first item."
 
 (after! meow
   (meow-normal-define-key '("w" . +my/meow-mark-word-extend)))
+
+;; `T' in normal state steps the Org heading or checkbox item at point through
+;; its common statuses. Meow's normal state swallows unbound keys, so it can't
+;; live in `org-mode-map'; outside Org it does nothing.
+(defvar +my/org-todo-cycle '("TODO" "STRT" "DONE")
+  "Statuses `T' steps a heading through, then back to no status.")
+
+(defun +my/org-next-todo-state ()
+  "The status after the current heading's, or nil to clear it."
+  (let* ((cycle (seq-filter (lambda (state) (member state org-todo-keywords-1))
+                            +my/org-todo-cycle))
+         (rest (cdr (member (org-get-todo-state) cycle))))
+    (cond ((null (org-get-todo-state)) (car cycle))
+          (rest (car rest))
+          (t nil))))
+
+(defun +my/org-toggle-status-dwim ()
+  "Toggle the checkbox at point, or step the heading's status."
+  (interactive)
+  (cond
+   ((not (derived-mode-p 'org-mode)) (user-error "Not in an Org buffer"))
+   ((org-at-item-checkbox-p) (org-toggle-checkbox))
+   ((org-at-heading-p) (org-todo (or (+my/org-next-todo-state) 'none)))
+   (t (user-error "Not on a heading or a checkbox"))))
+
+(after! meow
+  (meow-normal-define-key '("T" . +my/org-toggle-status-dwim)))
+
+(defvar +my/diff-hl-branch-mode nil)
+
+(defun +my/diff-hl-toggle-branch-base ()
+  "Switch the gutter between HEAD and the merge-base with the main branch."
+  (interactive)
+  (if +my/diff-hl-branch-mode
+      (progn
+        (diff-hl-reset-reference-rev-in-project)
+        (setq +my/diff-hl-branch-mode nil)
+        (message "Gutter: changes vs HEAD"))
+    (let ((base (magit-git-string "merge-base" "HEAD"
+                                  (concat "origin/" (magit-main-branch)))))
+      (diff-hl-set-reference-rev-in-project base)
+      (setq +my/diff-hl-branch-mode t)
+      (message "Gutter: changes vs %s (branch point)" (substring base 0 8)))))
+
+(map! :leader :desc "Gutter: toggle branch/HEAD" "g b" #'+my/diff-hl-toggle-branch-base)
+
+(after! diff-hl
+  (setq diff-hl-fringe-flat-bmp 'diff-hl-bmp-middle))
+
+(defun +my/org-promote-dwim ()
+  "Promote the heading or list item at point."
+  (interactive)
+  (unless (derived-mode-p 'org-mode) (user-error "Not in an Org buffer"))
+  (org-metaleft))
+
+(defun +my/org-demote-dwim ()
+  "Demote the heading or list item at point."
+  (interactive)
+  (unless (derived-mode-p 'org-mode) (user-error "Not in an Org buffer"))
+  (org-metaright))
+
+(defun +my/org-promote-subtree-dwim ()
+  "Promote the heading or list item at point along with its children."
+  (interactive)
+  (unless (derived-mode-p 'org-mode) (user-error "Not in an Org buffer"))
+  (org-shiftmetaleft))
+
+(defun +my/org-demote-subtree-dwim ()
+  "Demote the heading or list item at point along with its children."
+  (interactive)
+  (unless (derived-mode-p 'org-mode) (user-error "Not in an Org buffer"))
+  (org-shiftmetaright))
+
+(after! meow
+  (meow-normal-define-key
+   '("{" . +my/org-promote-dwim)
+   '("}" . +my/org-demote-dwim)
+   '("(" . +my/org-promote-subtree-dwim)
+   '(")" . +my/org-demote-subtree-dwim)))
+
+(defun +my/org-move-up-dwim ()
+  "Move the heading or list item at point above its previous sibling."
+  (interactive)
+  (unless (derived-mode-p 'org-mode) (user-error "Not in an Org buffer"))
+  (org-metaup))
+
+(defun +my/org-move-down-dwim ()
+  "Move the heading or list item at point below its next sibling."
+  (interactive)
+  (unless (derived-mode-p 'org-mode) (user-error "Not in an Org buffer"))
+  (org-metadown))
+
+(after! meow
+  (meow-normal-define-key
+   '("%" . +my/org-move-up-dwim)
+   '("$" . +my/org-move-down-dwim)))
